@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bluetooth Chat (Web Bluetooth + BLE UART)</title>
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#0ea5a4;--muted:#94a3b8;--text:#e6eef7}
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial;}
+    body{background:linear-gradient(180deg, #071021 0%, #081423 100%);color:var(--text);display:flex;align-items:center;justify-content:center;padding:20px;}
+    .app{width:100%;max-width:760px;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:12px;padding:18px;box-shadow:0 8px 30px rgba(2,6,23,0.6)}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+    h1{font-size:18px;margin:0;color:var(--text)}
+    .controls{display:flex;gap:8px;align-items:center}
+    button{background:var(--accent);border:none;color:#022;padding:8px 12px;border-radius:8px;font-weight:600;cursor:pointer}
+    button.secondary{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--text);padding:6px 10px}
+    #status{font-size:13px;color:var(--muted);margin-left:8px}
+    .chat{height:420px;background:linear-gradient(180deg, rgba(255,255,255,0.01), rgba(255,255,255,0.00));border-radius:10px;padding:14px;overflow:auto;border:1px solid rgba(255,255,255,0.02)}
+    .msg{margin:6px 0;display:flex;flex-direction:column;max-width:80%;}
+    .msg.me{align-self:flex-end;text-align:right}
+    .bubble{display:inline-block;padding:8px 12px;border-radius:12px;line-height:1.2}
+    .bubble.me{background:linear-gradient(90deg,#9be9e6,#67d8d6);color:#033}
+    .bubble.other{background:rgba(255,255,255,0.03);color:var(--text);border:1px solid rgba(255,255,255,0.02)}
+    .meta{font-size:11px;color:var(--muted);margin-top:4px}
+    .composer{display:flex;gap:8px;margin-top:12px}
+    input[type="text"]{flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.04);background:transparent;color:var(--text);outline:none}
+    .small{font-size:13px;color:var(--muted);margin-top:8px}
+    .warn{color:#ffb86b}
+  </style>
+</head>
+<body>
+  <div class="app" role="application">
+    <header>
+      <h1>Bluetooth Chat — Web Bluetooth (BLE UART)</h1>
+      <div class="controls">
+        <button id="connectBtn">Connect</button>
+        <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+        <span id="status">Not connected</span>
+      </div>
+    </header>
+
+    <div class="chat" id="chat"></div>
+
+    <div class="composer">
+      <input id="messageInput" type="text" placeholder="Type message..." disabled />
+      <button id="sendBtn" disabled>Send</button>
+    </div>
+
+    <div class="small">
+      This uses the <strong>Nordic UART Service</strong> UUIDs. The page must be served from <code>https</code> (or localhost). Browser must support Web Bluetooth. See notes below.
+    </div>
+  </div>
+
+  <script>
+    // Nordic UART Service (NUS) UUIDs (commonly used by BLE-UART firmware)
+    const NUS_SERVICE_UUID        = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_CHAR_TX_UUID        = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // write (from client -> peripheral)
+    const NUS_CHAR_RX_UUID        = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // notify (from peripheral -> client)
+
+    const connectBtn = document.getElementById('connectBtn');
+    const disconnectBtn = document.getElementById('disconnectBtn');
+    const sendBtn = document.getElementById('sendBtn');
+    const messageInput = document.getElementById('messageInput');
+    const chat = document.getElementById('chat');
+    const status = document.getElementById('status');
+
+    let device = null;
+    let server = null;
+    let txChar = null; // characteristic we write to (client -> peripheral)
+    let rxChar = null; // characteristic we subscribe to (notifications from peripheral)
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    function logMessage(text, who='other') {
+      const msg = document.createElement('div');
+      msg.className = 'msg ' + (who === 'me' ? 'me' : 'other');
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble ' + (who === 'me' ? 'me' : 'other');
+      bubble.textContent = text;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = (who === 'me' ? 'You' : 'Peer') + ' • ' + new Date().toLocaleTimeString();
+      msg.appendChild(bubble);
+      msg.appendChild(meta);
+      chat.appendChild(msg);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    async function connect() {
+      if (!navigator.bluetooth) {
+        alert('Web Bluetooth API is not available in this browser.');
+        return;
+      }
+      try {
+        status.textContent = 'Requesting device...';
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [NUS_SERVICE_UUID] }],
+          optionalServices: [NUS_SERVICE_UUID]
+        });
+        device.addEventListener('gattserverdisconnected', onDisconnected);
+        status.textContent = 'Connecting to GATT server...';
+        server = await device.gatt.connect();
+        status.textContent = 'Getting service...';
+        const service = await server.getPrimaryService(NUS_SERVICE_UUID);
+        status.textContent = 'Getting characteristics...';
+        txChar = await service.getCharacteristic(NUS_CHAR_TX_UUID);
+        rxChar = await service.getCharacteristic(NUS_CHAR_RX_UUID);
+        // start notifications
+        await rxChar.startNotifications();
+        rxChar.addEventListener('characteristicvaluechanged', handleNotifications);
+        status.textContent = `Connected to: ${device.name || device.id}`;
+        connectBtn.disabled = true;
+        disconnectBtn.disabled = false;
+        sendBtn.disabled = false;
+        messageInput.disabled = false;
+      } catch (err) {
+        console.error(err);
+        status.textContent = 'Error: ' + (err && err.message ? err.message : err);
+      }
+    }
+
+    function onDisconnected(e) {
+      status.textContent = 'Disconnected';
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = true;
+      sendBtn.disabled = true;
+      messageInput.disabled = true;
+      txChar = null; rxChar = null; server = null; device = null;
+    }
+
+    async function disconnect() {
+      if (device && device.gatt && device.gatt.connected) {
+        device.gatt.disconnect();
+      }
+      onDisconnected();
+    }
+
+    function handleNotifications(event) {
+      const value = event.target.value;
+      const text = decoder.decode(value);
+      // show in chat as other
+      logMessage(text, 'other');
+    }
+
+    async function sendMessage() {
+      const text = messageInput.value.trim();
+      if (!text || !txChar) return;
+      try {
+        // write as UTF-8 bytes
+        const data = encoder.encode(text);
+        // Some UART services expect writeWithoutResponse; try writeValue
+        await txChar.writeValue(data);
+        logMessage(text, 'me');
+        messageInput.value = '';
+      } catch (err) {
+        console.error('Send failed', err);
+        status.textContent = 'Send error: ' + (err && err.message ? err.message : err);
+      }
+    }
+
+    connectBtn.addEventListener('click', connect);
+    disconnectBtn.addEventListener('click', disconnect);
+    sendBtn.addEventListener('click', sendMessage);
+    messageInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') sendMessage();
+    });
+
+    // Optional: auto reconnect if page reloads and device remembered (limited)
+    // Note: persistent device access varies by browser and user permissions.
+  </script>
+</body>
+</html>
